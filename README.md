@@ -2,7 +2,8 @@
 
 **Sorts the record. Does not decide.**
 
-![JusticeLens linking paragraph 82 of a 2015 court decision to the paragraphs where two higher courts later discussed it](docs/demo.jpg)
+<img width="1500" height="781" alt="Gill_Fig5_JusticeLens_Demo_Screenshot" src="https://github.com/user-attachments/assets/465e17ef-3d05-4f97-8842-aea51b3ac2c3" />
+
 
 ## What it is
 
