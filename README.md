@@ -101,6 +101,6 @@ Python 3, using only its built-in tools.
 
 Some parts of the code were written with help from Claude (Anthropic).
 
-## Author
+Author
 
-Dishneet Gill, Bachelor of Science student (computational science), Capilano University
+Dishneet Gill, Bachelor of Science student (computational science), Capilano University. I built JusticeLens for my capstone course (CAPS 499) as a working demo for my research article on AI in the Canadian justice system.
