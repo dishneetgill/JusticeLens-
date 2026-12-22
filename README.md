@@ -92,6 +92,19 @@ To check the sorting yourself, first create a test sheet, then score it:
 python justicelens.py --make-test
 python justicelens.py --test
 ```
+## Sample output
+
+Running `python justicelens.py` on the three *Ewert v. Canada* decisions prints:
+
+```
+Decision               Paragraphs     W     A     R  Not sorted
+2015 FC 1093                  116    29     7    73           7
+2016 FCA 203                   35     1     3    19          12
+2018 SCC 30                   129     4    10    93          22
+W = witness/expert summary   A = one side's argument   R = court's own reasoning
+```
+
+It also creates `report.html`, a web page showing each court's paragraphs side by side, and `justicelens.db`, a SQLite database with all the results.
 
 ## Results
 
