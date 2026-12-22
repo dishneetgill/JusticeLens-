@@ -1,22 +1,22 @@
 """
 JusticeLens - sorts the passages in published court decisions. It does not decide.
 
-How it works, in four steps (each is a section of this file):
-  1. READ    split each saved decision into its numbered paragraphs
-  2. LABEL   label each paragraph from clue words (see CLUE WORDS):
-               W = the judge's summary of what a witness or expert said
-               A = one side's argument (and whose side)
-               R = the court's own reasoning
-               N = not sorted - read it yourself
-  3. STORE   save everything in a SQLite database (justicelens.db)
-             and answer questions with SQL: GROUP BY, JOIN, a subquery
-  4. SHOW    follow the paragraph numbers a higher court cites,
-             print the results and build report.html
+Steps:
+  1. Read each saved decision and split it into numbered paragraphs.
+  2. Label each paragraph using clue words:
+       W = the judge's summary of what a witness or expert said
+       A = one side's argument (and whose side)
+       R = the court's own reasoning
+       N = not sorted
+  3. Store everything in a SQLite database (justicelens.db) and use SQL
+     (JOIN, GROUP BY, a subquery) to count and compare.
+  4. Follow the paragraph numbers higher courts cite, print the results
+     and build report.html.
 
-What it never does: it never says who is right and never writes a recommended conclusion.
+It never says which court is right and never recommends a conclusion.
 
-Built for CAPS 499 (Capilano University), with help from Claude (Anthropic).
-Uses only the Python standard library: nothing to install.
+Built for CAPS 499 at Capilano University.Some parts of the code were written
+with help from Claude. Uses only the Python standard library.
 
 HOW TO RUN
   python justicelens.py                      sort the decisions + make report.html
@@ -37,15 +37,10 @@ from datetime import datetime
 from pathlib import Path
 
 
-# =============================================================================
-# CLUE WORDS AND TEXT PATTERNS (data, not logic)
-# =============================================================================
-# The clue words and text patterns JusticeLens looks for.
-#
-# This file holds DATA, not logic. Every pattern is a regular expression (a search
-# pattern). Change a pattern here and the labels change everywhere.
+# Clue words and text patterns.
+# These are regular expressions (search patterns). Changing one changes the labels.
 
-# The four labels (saved in the database table "kind")
+# The four labels (also saved in the database table "kind")
 KINDS = {
     "W": "Witness / expert summary",
     "A": "One side's argument",
@@ -204,13 +199,9 @@ APPEAL_WORDS = re.compile(r"\bCourt of Appeal\b", re.I)
 SELF_WORDS = re.compile(r"\bmy colleague\b|\bthe majority\b|\bJustice \w+ relies\b", re.I)
 
 
-# =============================================================================
-# STEPS 1 AND 2: READ AND LABEL
-# =============================================================================
-# Step 1 (READ) and Step 2 (LABEL).
-#
-# READ:  split a saved decision into its numbered paragraphs [1], [2], [3] ...
-# LABEL: give each paragraph points for its clue words and pick the clear winner.
+# Steps 1 and 2: read each decision and label its paragraphs.
+# Reading splits a decision into its numbered paragraphs [1], [2], [3] ...
+# Labelling gives each paragraph points for its clue words and picks the clear winner.
 
 def read_text(path):
     raw = path.read_bytes()
@@ -423,25 +414,18 @@ def topic_regex(topic):
     return re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")", re.I)
 
 
-# =============================================================================
-# STEP 3: STORE (SQLite) AND THE SQL QUESTIONS
-# =============================================================================
-# Step 3 (STORE) and the SQL questions JusticeLens asks.
+# Step 3: store everything in SQLite and answer questions with SQL.
+# The database file (justicelens.db) can be opened in DB Browser for SQLite.
 #
-# Every decision is saved in a small SQLite database (justicelens.db), so the
-# results can be counted, grouped and joined with plain SQL. You can open the
-# file in "DB Browser for SQLite" to look at the tables yourself.
+# Relationships:
+#   decision  - paragraph   one to many
+#   decision  - party       one to many
+#   kind      - paragraph   one to many (kind is a lookup table)
+#   paragraph - clue        one to many
+#   paragraph - paragraph   many to many, through para_link
 #
-# The design (an ERD in words):
-#
-#     kind (lookup)        1 ──< paragraph       one label has many paragraphs
-#     decision (strong)    1 ──< party           a decision names its parties
-#     decision (strong)    1 ──< paragraph       a decision has many paragraphs
-#     paragraph (weak)     1 ──< clue            a paragraph has many clue words
-#     paragraph >──< paragraph through para_link (a paragraph can cite many, and be cited by many)
-#
-# paragraph is a WEAK entity: "paragraph 82" exists in every decision, so a
-# paragraph is only identified by its decision AND its number, a composite key.
+# paragraph is a weak entity: every decision has a paragraph 82, so a paragraph
+# needs both its decision and its number to be identified (composite key).
 
 SCHEMA = """
 CREATE TABLE kind (                    -- lookup table: W, A, R, N and their names
@@ -652,14 +636,10 @@ def link_groups(db, decisions):
     return groups
 
 
-# =============================================================================
-# PARAGRAPH LINKS BETWEEN COURTS
-# =============================================================================
-# Paragraph links: where a higher court points to a paragraph of the court below.
-#
+# Paragraph links between courts.
 # Higher courts cite the paragraphs they review, e.g. "(reasons, at paragraph 82)".
-# JusticeLens follows those numbers and shows the words each court uses
-# ("erred", "correctly"). It never decides which court was right.
+# These functions follow those numbers and record the words each court uses
+# ("erred", "correctly"), without deciding which court was right.
 
 def stance_words(text):
     """Words a court uses about a court decision (shown, never judged).
@@ -778,11 +758,8 @@ def read_on(decisions, p, limit=3):
     return found[:limit]
 
 
-# =============================================================================
-# STEP 4: SHOW (terminal and report.html)
-# =============================================================================
-# Step 4 (SHOW): print the results in the terminal and build report.html.
-# The numbers come from the SQL queries in step 3.
+# Step 4: print the results and build report.html.
+# The counts come from the SQL queries in step 3.
 
 def excerpt_at(text, pos, ref):
     """A short piece of text around a paragraph reference, with the reference highlighted."""
@@ -854,11 +831,11 @@ def print_report(db, decisions, topic, trx, matches, pairs, folder, groups):
     print(f"Read {len(decisions)} decision(s) from: {folder.name}/")
     print()
     print(f"{'Decision':<22}{'Paragraphs':>11}{'W':>6}{'A':>6}{'R':>6}{'Not sorted':>12}")
-    for n in kind_counts(db):                        # SQL: GROUP BY decision
+    for n in kind_counts(db):                        # counts per decision
         cells = "".join(c(str(n[k]).rjust(w), k) for k, w in (("W", 6), ("A", 6), ("R", 6), ("N", 12)))
         print(f"{n['name']:<22}{n['total']:>11}" + cells)
     print(c("W = witness/expert summary   A = one side's argument   R = court's own reasoning", "dim"))
-    for d, sides in side_counts(db):                 # SQL: GROUP BY side
+    for d, sides in side_counts(db):                 # arguments per side
         if sides:
             print(c(f"   {d}: arguments by side - " + ", ".join(f"{k} {v}" for k, v in sides), "dim"))
     print()
@@ -1087,13 +1064,7 @@ def build_html(db, decisions, topic, trx, matches, pairs, folder, groups):
     return "".join(out)
 
 
-# =============================================================================
-# THE TEST AND RUNNING THE PROGRAM
-# =============================================================================
-
-# ---------------------------------------------------------------------------
-# SETTINGS - change these and press Run
-# ---------------------------------------------------------------------------
+# Settings (change these and press Run)
 TOPIC = "burden|onus"          # words to look for; use | to mean "or"
 DECISIONS_FOLDER = "decisions"  # where your .txt decisions are saved
 TEST_SIZE = 15                  # passages in the hand-labelling test
@@ -1108,9 +1079,7 @@ EWERT_LINKS = [
 ]
 
 
-# ---------------------------------------------------------------------------
 # The 15-passage hand-labelling test
-# ---------------------------------------------------------------------------
 SHEET = "test_sheet.txt"
 LABEL_HELP = """Label each passage YOURSELF before you look at JusticeLens's labels.
 Type ONE letter after "MY LABEL:" and save the file.
@@ -1201,7 +1170,6 @@ def run_test(decisions, path):
     print("\nSaved: test_results.txt")
 
 
-# ---------------------------------------------------------------------------
 def main():
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -1222,7 +1190,7 @@ def main():
     folder = BASE / (args.folder or DECISIONS_FOLDER)
     db = open_db(BASE / "justicelens.db")
     if folder.exists():
-        load_folder(db, folder)                     # steps 1-3: READ, LABEL, STORE
+        load_folder(db, folder)                     # read, label and store
     decisions = all_paragraphs(db)
 
     if not decisions:
@@ -1242,12 +1210,12 @@ def main():
 
     topic = args.topic or TOPIC
     trx = topic_regex(topic)
-    matches = topic_matches(db, trx)                # SQL: WHERE body REGEXP topic
-    pairs = read_together(db, decisions, trx)       # SQL: self-join + subquery
+    matches = topic_matches(db, trx)                # paragraphs on the topic
+    pairs = read_together(db, decisions, trx)       # witness summary + reasoning pairs
     save_links(db, find_links(decisions))
-    groups = link_groups(db, decisions)             # SQL: GROUP BY cited paragraph
+    groups = link_groups(db, decisions)             # most-cited paragraphs first
 
-    print_report(db, decisions, topic, trx, matches, pairs, folder, groups)    # step 4: SHOW
+    print_report(db, decisions, topic, trx, matches, pairs, folder, groups)
     out = BASE / "report.html"
     out.write_text(build_html(db, decisions, topic, trx, matches, pairs, folder, groups), encoding="utf-8")
     print(f"\nReport saved: {out.name}" + ("" if args.no_open else "  (opening in your browser)"))
