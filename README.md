@@ -2,115 +2,104 @@
 
 **Sorts the record. Does not decide.**
 
-JusticeLens reads judges' published reasons for judgment. It splits each decision into its numbered paragraphs and sorts every paragraph into one of three kinds:
+![JusticeLens linking paragraph 82 of a 2015 court decision to the paragraphs where two higher courts later discussed it](docs/demo.jpg)
 
-| Letter | Kind | Example clue words |
-|---|---|---|
-| **W** | The judge's summary of what a witness or expert said | testified, her evidence, cross-examination |
-| **A** | One side's argument, with whose side it is | submits, argues, the appellant |
-| **R** | The court's own reasoning | I find, in my view, we would |
+## What it is
 
-If the clue words don't give a clear answer, the paragraph stays **Not sorted**.
+JusticeLens is a small Python program I built for my capstone research project at Capilano University.
 
-It then does three things:
+It reads court decisions, which are the written explanations judges publish after deciding a case, and shows side by side how different courts described and used the same evidence.
 
-1. **Topic side by side.** Every paragraph on one topic is laid out with one column per court, so you can see how each court handled it in its own words.
-2. **Read together.** Inside one decision, it places a witness or expert summary that uses reliability words (like "unreliable" or "not validated") next to the court's own reasoning on the same topic.
+## Why I built it
 
-3. **Paragraph links.** Higher courts cite the exact paragraphs they review, for example "(reasons, at paragraph 82)". JusticeLens follows those numbers and links each one to the paragraph of the court below. It shows the words each court uses about it, such as "erred" or "correctly found", and points to the paragraphs that follow ("read on"). References to other cases are skipped.
+When someone disagrees with a court's decision, they can **appeal**: ask a higher court to review it. The higher court then checks whether the first court used the evidence properly.
 
-There are also things it never does:
+Some people suggest letting AI help by recommending an answer. My research found a problem with that: when a judge sees a recommended answer first, it can pull them toward it before they have thought the case through.
 
-- It never says which court is right.
-- It never writes a recommended conclusion.
-- It never sees transcripts. Because of that, every witness or expert summary is marked **"Not checked against the actual testimony."**
+So I built a tool that does the opposite. Instead of giving an answer, it organizes the information and leaves the decision to the judge.
 
-Every label shows the clue words that produced it, so you can question it.
+## What it does
 
----
+1. **Splits** each court decision into its numbered paragraphs. Canadian court decisions number every paragraph, so each one can be found and cited exactly.
+2. **Labels** each paragraph by looking for clue words:
+   - **W** — a summary of what a witness or expert said (clues like "testified" or "her evidence")
+   - **A** — an argument made by one side of the case (clues like "submits" or "argues")
+   - **R** — the court's own reasoning (clues like "I find" or "in my view")
+   - If the clue words don't give a clear answer, the paragraph is marked **Not sorted** instead of guessing.
+3. **Connects** the decisions:
+   - Shows every paragraph about one topic side by side, with one column for each court.
+   - When a higher court mentions a specific paragraph of the earlier decision (for example, "paragraph 82"), it links the two and shows the words each court used about it, such as "erred" or "correctly found".
+4. **Creates a report** (`report.html`) that opens in any web browser.
 
-## 1. Set up (once)
+## What it never does
 
-1. Install **Python 3** from python.org. On Windows, tick **"Add Python to PATH"** during setup.
-2. In VS Code, install the **Python** extension (made by Microsoft).
-3. Unzip this folder. In VS Code, choose **File → Open Folder…** and pick `JusticeLens`.
+- It never says which court was right.
+- It never recommends a conclusion.
+- It cannot see trial transcripts (the word-for-word record of what was said in court), so every witness summary is marked "not checked against the actual testimony".
+- Every label shows the clue words that produced it, so anyone can check and question it.
 
-You don't need to install anything else. JusticeLens uses only Python's built-in tools.
+## Results
 
-## 2. Add the three Ewert decisions
+- Tested on the three decisions in *Ewert v. Canada* (2015, 2016 and 2018). In this case, a prisoner challenged the risk tests used on Indigenous prisoners, and three courts reached different conclusions.
+- **Sorted 239 of 280 paragraphs (85%).** The other 41 were left unsorted, mostly because they quoted a law or mixed several people's views in one paragraph.
+- The clue words were adjusted using these three decisions, so the tool would likely sort fewer paragraphs in other cases.
 
-For each decision below:
+## What I learned
 
-1. Open the link and press **Ctrl+A**, then **Ctrl+C**.
-2. In VS Code, right-click the `decisions` folder and choose **New File**.
-3. Name the file exactly as shown, paste with **Ctrl+V**, and save.
+- How to write rules that work on real-world text, which is often messy and inconsistent.
+- How to design software that supports a person's judgment instead of replacing it.
+- How to test a tool honestly: the program includes a 15-paragraph check where a person labels paragraphs first, then compares their labels with the tool's.
 
-| File name | Link |
-|---|---|
-| `2015_FC_1093.txt` | https://canlii.ca/t/gl9d9 |
-| `2016_FCA_203.txt` | https://canlii.ca/t/gss4v |
-| `2018_SCC_30.txt` | https://www.canlii.org/en/ca/scc/doc/2018/2018scc30/2018scc30.html |
+## Next steps
 
-You don't need to clean anything up. JusticeLens skips the page menus and headnote, starts at paragraph [1], and stops at "Solicitors for…".
+- Test it on many more court decisions, with legal professionals checking the labels.
+- Test whether an AI model could label paragraphs more accurately while following the same rules.
 
-## 3. Run it
+## Try it yourself
 
-```
-python justicelens.py
-```
+### What you need
 
-The default topic is `burden|onus`. That's where the Federal Court and the Federal Court of Appeal split. The `|` means "or".
+- **Python 3**, a free programming language. If you don't have it, download it from [python.org](https://www.python.org/downloads/). On Windows, tick **"Add Python to PATH"** during installation.
+- Nothing else. JusticeLens only uses tools that come with Python.
 
-To try another topic:
+### Steps
 
-```
-python justicelens.py --topic "Aboriginal|Indigenous"
-python justicelens.py --topic "PCL-R"
-python justicelens.py --topic "cultural"
-```
-
-You can also change `TOPIC = ...` near the top of `justicelens.py` and press Run.
-
-## 4. The 15-passage test (checks how well the sorting works)
-
-1. Make the test sheet:
+1. **Download this project.** Click the green **Code** button near the top of this page, choose **Download ZIP**, then unzip the folder.
+2. **Add the court decisions.** The three decisions are not included here, so each user saves their own copy. The `decisions` folder has a short guide (`decisions/README.md`) that explains how.
+3. **Open a terminal in the project folder.** A terminal is a window where you type commands.
+   - **Windows:** open the folder, click the address bar at the top, type `cmd` and press **Enter**.
+   - **Mac:** right-click the folder and choose **New Terminal at Folder**.
+4. **Run the program** by typing this and pressing **Enter**:
 
    ```
-   python justicelens.py --make-test
+   python justicelens.py
    ```
 
-   This picks 15 random paragraphs (5 from each decision) and saves them in `test_sheet.txt`. **It does not show JusticeLens's labels.**
-2. Open `test_sheet.txt` and label every passage **yourself**. Type W, A, R or O after `MY LABEL:`, then save. Do this before you look at JusticeLens's labels, or its answers could anchor yours.
-3. Score it:
+   On a Mac, you may need to type `python3` instead of `python`.
 
-   ```
-   python justicelens.py --test
-   ```
+### Optional
 
-   This shows how many of the 15 JusticeLens matched, a table of where you agreed and disagreed, and each disagreement with its clue words. The results are also saved in `test_results.txt`.
+To look at a different topic, add `--topic` and a word:
 
-## 5. Screenshot for Fig. 6
+```
+python justicelens.py --topic "Indigenous"
+```
 
-Run step 3, then take a screenshot of VS Code with the terminal output showing. You can also screenshot `report.html` in your browser.
+To check the sorting yourself, first create a test sheet, then score it:
 
----
+```
+python justicelens.py --make-test
+python justicelens.py --test
+```
 
-## How the labels are made
+## Built with
 
-Each kind of passage has clue words. A strong clue is worth 2 points and a weak clue is worth 1. The same words never count twice. The kind whose strong clue appears first in the paragraph gets 2 extra points, because a paragraph's opening words usually show what it is. The highest total wins.
+Python 3, using only its built-in tools.
 
-- A **witness summary (W)** or an **argument (A)** needs at least one strong clue.
-- If **no witness, side or earlier court is speaking**, the paragraph is labelled as the **court's own words (R)**, because a judgment is written in the court's voice.
-- For **arguments**, the words just before the argument verb (such as "Mr. Ewert argues" or "The Crown submits") show **whose side** it is. The parties are read from the top of the decision.
+## AI acknowledgement
 
-A paragraph is **Not sorted** if:
+Some parts of the code were written with help from Claude (Anthropic).
 
-- two kinds tie,
-- it mostly **describes an earlier court's decision**, or
-- it mostly **quotes a law**.
+## Author
 
-The clue lists are in `RULES` near the top of `justicelens.py`. You can read them and change them.
-
-**Note:** the clue words were improved using the three Ewert decisions, so the 15-passage test may score higher on these decisions than it would on new ones.
-
-AI Acknowledgement: Built for CAPS 499 at Capilano University with help from Claude in some parts of coding. 
+Dishneet Gill, Bachelor of Science student (computational science), Capilano University
