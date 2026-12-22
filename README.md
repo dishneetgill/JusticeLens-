@@ -93,6 +93,27 @@ python justicelens.py --make-test
 python justicelens.py --test
 ```
 
+## Results
+
+- I tested JusticeLens on the three court decisions in *Ewert v. Canada* (2015, 2016 and 2018). In this case, a prisoner challenged the risk tests used on Indigenous prisoners, and three courts came to different conclusions.
+- **It sorted 239 of 280 paragraphs (85%).** For the other 41, the clue words were not clear enough, so the tool left them unsorted instead of guessing.
+
+## Limitations
+
+- **It has only been tested on one case.** I adjusted the clue words using these three decisions, so it would probably sort fewer paragraphs in other cases.
+- **It can make mistakes.** The tool looks for clue words. It does not understand what a paragraph means, so unusual wording can lead to the wrong label.
+- **Its accuracy has not been checked by experts yet.** The 15-paragraph check compares the tool with one person's labels, not with trained legal professionals.
+- **It only reads published decisions.** It cannot see trial transcripts (the word-for-word record of what was said in court), so it cannot check whether a judge described a witness accurately.
+- **It only finds certain kinds of references.** It finds references written like "paragraph 82", but may miss ones written another way.
+- **Setup is done by hand.** Each decision has to be copied and saved manually, and it only works with English decisions that have numbered paragraphs.
+
+## Future plans
+
+1. **Test it on more cases:** at least 20 decisions from different courts and areas of law.
+2. **Check its accuracy properly:** ask law students or legal professionals to label 100 or more paragraphs, then compare their labels with the tool's.
+3. **Compare simple rules with AI:** test whether an AI model can label paragraphs more accurately while following the same rules: show the sources, and never recommend a conclusion.
+4. **Make it easier to use:** load decisions automatically where the website allows it, support French decisions, and add a simple web page so people don't need to use the terminal.
+
 ## Built with
 
 Python 3, using only its built-in tools.
