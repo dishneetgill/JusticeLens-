@@ -1,77 +1,51 @@
 """
 JusticeLens - sorts the passages in published court decisions. It does not decide.
 
-What it does
-  1. Reads judges' written reasons for judgment saved as .txt files
-     (copied from CanLII or a court website).
-  2. Splits each decision into its numbered paragraphs: [1], [2], [3] ...
-  3. Sorts every paragraph into one of three kinds, using simple clue words:
-        W = the judge's summary of what a witness or expert said
-        A = one side's argument (and whose side: the person's or the government's)
-        R = the court's own reasoning
-     If no witness, side or earlier court is speaking, the words are the court's own.
-     A paragraph stays "Not sorted" if the clues tie, if it describes an earlier
-     court's decision, or if it mostly quotes a law.
-  4. Shows the clue words behind every label, so the reader can question it,
-     and marks every witness/expert summary as NOT checked against the actual
-     testimony (JusticeLens never sees transcripts).
-  5. Lines up the paragraphs on one topic side by side, one column per court.
-  6. Inside one decision, places a witness/expert summary that uses
-     reliability words (e.g. "unreliable") next to the court's own reasoning
-     on the same topic, so a judge can read the two together.
-  7. Follows the paragraph numbers a higher court cites (e.g. "reasons, at
-     paragraph 82") and links them to the exact paragraph of the court below,
-     showing the words each court uses about it ("erred", "correctly").
+How it works, in four steps (each is a section of this file):
+  1. READ    split each saved decision into its numbered paragraphs
+  2. LABEL   label each paragraph from clue words (see CLUE WORDS):
+               W = the judge's summary of what a witness or expert said
+               A = one side's argument (and whose side)
+               R = the court's own reasoning
+               N = not sorted - read it yourself
+  3. STORE   save everything in a SQLite database (justicelens.db)
+             and answer questions with SQL: GROUP BY, JOIN, a subquery
+  4. SHOW    follow the paragraph numbers a higher court cites,
+             print the results and build report.html
 
-What it never does
-  It never says who is right, never scores a decision, and never writes a
-  recommended conclusion.
+What it never does: it never says who is right and never writes a recommended conclusion.
 
 Built for CAPS 499 (Capilano University), with help from Claude (Anthropic).
 Uses only the Python standard library: nothing to install.
 
-HOW TO RUN (see README.md for more)
+HOW TO RUN
   python justicelens.py                      sort the decisions + make report.html
   python justicelens.py --topic "PCL-R"      choose a different topic
   python justicelens.py --make-test          make a 15-passage test sheet
   python justicelens.py --test               score JusticeLens against your labels
 """
-
 import argparse
 import html
 import os
 import random
 import re
+import sqlite3
 import sys
 import textwrap
 import webbrowser
 from datetime import datetime
 from pathlib import Path
 
-# ---------------------------------------------------------------------------
-# SETTINGS - change these and press Run
-# ---------------------------------------------------------------------------
-TOPIC = "burden|onus"          # words to look for; use | to mean "or"
-DECISIONS_FOLDER = "decisions"  # where your .txt decisions are saved
-TEST_SIZE = 15                  # passages in the hand-labelling test
-TEST_SEED = 499                 # keeps the random test passages the same each time
 
-BASE = Path(__file__).resolve().parent
+# =============================================================================
+# CLUE WORDS AND TEXT PATTERNS (data, not logic)
+# =============================================================================
+# The clue words and text patterns JusticeLens looks for.
+#
+# This file holds DATA, not logic. Every pattern is a regular expression (a search
+# pattern). Change a pattern here and the labels change everywhere.
 
-EWERT_LINKS = [
-    ("2015_FC_1093.txt", "https://canlii.ca/t/gl9d9"),
-    ("2016_FCA_203.txt", "https://canlii.ca/t/gss4v"),
-    ("2018_SCC_30.txt", "https://www.canlii.org/en/ca/scc/doc/2018/2018scc30/2018scc30.html"),
-]
-
-
-def ensure_folders():
-    """Create the decisions folder if it is missing."""
-    (BASE / DECISIONS_FOLDER).mkdir(exist_ok=True)
-
-# ---------------------------------------------------------------------------
-# The three kinds of passages (plus "Not sorted")
-# ---------------------------------------------------------------------------
+# The four labels (saved in the database table "kind")
 KINDS = {
     "W": "Witness / expert summary",
     "A": "One side's argument",
@@ -169,9 +143,7 @@ RELIABILITY = re.compile(
     re.I,
 )
 
-# ---------------------------------------------------------------------------
-# Reading a decision
-# ---------------------------------------------------------------------------
+# Patterns for reading a decision: numbered paragraphs, headings, where to stop
 PARA_START = re.compile(r"^\s*\[(\d{1,4})\]\s*(.*)$")
 STOP_LINE = re.compile(
     r"^\s*(?:solicitors for|solicitors of record|names of counsel|counsel of record|"
@@ -190,23 +162,55 @@ SIGNATURE = re.compile(r"^\s*[\"“][^\"”]{3,60}[\"”]\s*$")  # e.g. "Michael
 ROLE_LINE = re.compile(r"(?:^|\s{2,})(Plaintiff|Defendant|Appellant|Respondent|Applicant)s?\s*$", re.I)
 GOV_NAME = re.compile(r"Her Majesty|His Majesty|Attorney General|Correctional Service|Canada \(|Minister|The Queen|The King", re.I)
 
+QUOTES_LAW = re.compile(
+    r"\b(?:reads as follows|provides as follows|read as follows|in these terms|provides:|states:)|"
+    r"(?:^|\s)\d{1,3}\s*\.?\s*\(\d\)\s+(?:The|Where|When|No|An?|Every)\b", re.I)
+SECTION_E = re.compile(r"background|judgments? below|decisions? below|decision of the|history", re.I)
+SECTION_W = re.compile(r"\bevidence\b|\bexpert|\btestimony|\bwitness|\bDr\.", re.I)
 
-class Paragraph:
-    def __init__(self, decision, number, reasons, section):
-        self.decision = decision
-        self.number = number
-        self.reasons = reasons      # "Main reasons" or e.g. "Rowe J. (dissenting)"
-        self.section = section      # last heading seen, e.g. "II. Analysis"
-        self.lines = []
-        self.kind = "N"
-        self.clues = {}             # kind -> list of clue words found
-        self.note = ""
-        self.side = ""              # for arguments: whose side
+# Patterns for finding whose argument it is
+ARG_VERB = re.compile(r"\b(?:argues|argued|contends|contended|submits|submitted|alleges|alleged|asserts|asserted|"
+                      r"claims|claimed|maintains|maintained|urges|urged|advances|advanced|acknowledges|asks|"
+                      r"objected|framed|takes the position|took the position|position|argument)\b", re.I)
+GOV_WORDS = re.compile(r"\b(?:Crown|Correctional Service|CSC|the Service|Attorney General|Her Majesty|Commissioner)\b", re.I)
+DEFENCE = re.compile(r"\bthe defen[cs]e\b|\bthe accused\b", re.I)
+ROLE_WORDS = re.compile(r"\b(plaintiff|defendant|appellant|respondent|applicant)s?\b", re.I)
 
-    @property
-    def text(self):
-        return " ".join(" ".join(self.lines).split())
+# Higher courts cite the paragraphs they are reviewing, e.g. "(reasons, at
+# paragraph 82)" or "...: para. 82". JusticeLens follows those numbers and shows
+# the words each court uses. It never decides which court was right.
+PARA_REF = re.compile(
+    r"\b(?:paragraphs?|paras?\.)\s*(\d{1,4}(?:\s*(?:-|–|to)\s*\d{1,4})?"
+    r"(?:\s*(?:,\s*and|,|and)\s*\d{1,4}(?:\s*(?:-|–|to)\s*\d{1,4})?)*)", re.I)
+OTHER_CASE = re.compile(
+    r"\b\d{4}\s+(?:SCC|FCA|FC|CanLII|BCCA|ONCA|QCCA|ABCA|YKCA|FCTD)\s+\d+|S\.C\.R\.|F\.T\.R\.|N\.R\.|C\.R\.R\.|"
+    r"\bv\.\s|\(\d{4}\)|\bR\.F\.|\bA\.R\.|Statement of Claim|\byour paragraph|\bsee\s", re.I)
+ERROR_WORDS = re.compile(
+    r"\berred\b|\berror\b|\bincorrect\w*|\bmisapprehend\w*|\bmisconstru\w*|\bwrong(?:ly)?\b|"
+    r"\bfail(?:ed|ing) to (?:require|consider|address|apply|explain|give|conclude)\b|"
+    r"\bdid not (?:expressly )?(?:consider|address)\b|\bought to have\b|\bcited no authority\b|"
+    r"\bshould not be seen to endorse\b|\bmy concern\b", re.I)
+COURT_IN_SENTENCE = re.compile(r"\btrial judge|\bthe judge\b|\bFederal Court|\bCourt of Appeal|\bthe Court\b|"
+                               r"\b[Hh]e\b|\b[Ss]he\b|\breasons\b|\bmy colleague", re.I)
+NEGATED = re.compile(r"\b(?:no indication that|not|never|no)\b[^.]{0,30}$", re.I)
+QUOTED = re.compile(r"[“\"][^”\"]{0,600}[”\"]")
+AGREE_WORDS = re.compile(
+    r"\bcorrect(?:ly)?\b|\bwas right\b|\bmade no error\b|\bno error\b|\bdid not err\b|\bamply supported\b|"
+    r"\breasonably concluded\b|\bI agree with the trial judge\b|\bnot (?:be )?disturb\w*", re.I)
+SENT_END = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bss)(?<!\bs)(?<!\bv)(?<!\bpara)(?<!\bparas)(?<!\bNo)"
+                      r"(?<!\bJ)(?<!\bJJ)[.?!]\s+(?=[A-Z“\"(])")
+TRIAL_WORDS = re.compile(r"\btrial judge\b|\bthe judge\b|\bFederal Court(?! of Appeal)\b|\btrial\b", re.I)
+APPEAL_WORDS = re.compile(r"\bCourt of Appeal\b", re.I)
+SELF_WORDS = re.compile(r"\bmy colleague\b|\bthe majority\b|\bJustice \w+ relies\b", re.I)
 
+
+# =============================================================================
+# STEPS 1 AND 2: READ AND LABEL
+# =============================================================================
+# Step 1 (READ) and Step 2 (LABEL).
+#
+# READ:  split a saved decision into its numbered paragraphs [1], [2], [3] ...
+# LABEL: give each paragraph points for its clue words and pick the clear winner.
 
 def read_text(path):
     raw = path.read_bytes()
@@ -226,14 +230,10 @@ def nice_name(path):
 
 
 def parse_decision(path):
-    """Split a saved decision into its numbered paragraphs."""
-    name = nice_name(path)
-    paras = []
-    current = None
-    reasons = "Main reasons"
-    section = ""
-    restart_ok = False
-
+    """Split a saved decision into its numbered paragraphs.
+    Returns the paragraphs (no, reasons, section, text) and the parties."""
+    paras, current = [], None
+    reasons, section, restart_ok = "Main reasons", "", False
     lines = read_text(path).splitlines()
     parties = read_parties(lines)
     for line in lines:
@@ -242,42 +242,38 @@ def parse_decision(path):
         m = PARA_START.match(line)
         if m:
             n = int(m.group(1))
-            last = paras[-1].number if paras else None
+            last = paras[-1]["no"] if paras else None
             if last is None:
-                ok = n <= 3
+                ok = n <= 3                        # the first paragraph is [1], [2] or [3]
             elif restart_ok and n <= 3:
-                ok = True
+                ok = True                          # separate reasons may start again at [1]
             else:
-                ok = last < n <= last + 5
+                ok = last < n <= last + 5          # otherwise numbers go up a little at a time
             if ok:
-                current = Paragraph(name, n, reasons, section)
+                current = {"no": n, "reasons": reasons, "section": section, "lines": []}
                 if m.group(2).strip():
-                    current.lines.append(m.group(2))
+                    current["lines"].append(m.group(2))
                 paras.append(current)
                 restart_ok = False
                 continue
         if not paras:
-            continue  # still in the page header / headnote
+            continue                               # still in the page header / headnote
         s = SEPARATE_REASONS.match(line)
-        if s:
+        if s:                                      # e.g. "Rowe J. (dissenting in part)"
             reasons = f"{' '.join(s.group(1).split())} ({s.group(2).strip().lower()})"
-            current = None
-            restart_ok = True
+            current, restart_ok = None, True
             continue
         if STOP_LINE.match(line) or SIGNATURE.match(line):
             current = None
             continue
         if HEADING.match(line) and not line.rstrip().endswith((".", ";", ",")):
-            section = " ".join(line.split())
-            current = None
+            section, current = " ".join(line.split()), None
             continue
         if current is not None:
-            current.lines.append(line)
-
-    paras = [p for p in paras if p.text]
+            current["lines"].append(line)
     for p in paras:
-        p.parties = parties
-    return paras
+        p["text"] = " ".join(" ".join(p["lines"]).split())
+    return [p for p in paras if p["text"]], parties
 
 
 def read_parties(lines):
@@ -310,28 +306,15 @@ def read_parties(lines):
     return {"roles": roles, "person": person or "The individual"}
 
 
-# ---------------------------------------------------------------------------
-# Sorting a paragraph
-# ---------------------------------------------------------------------------
-QUOTES_LAW = re.compile(
-    r"\b(?:reads as follows|provides as follows|read as follows|in these terms|provides:|states:)|"
-    r"(?:^|\s)\d{1,3}\s*\.?\s*\(\d\)\s+(?:The|Where|When|No|An?|Every)\b", re.I)
-SECTION_E = re.compile(r"background|judgments? below|decisions? below|decision of the|history", re.I)
-SECTION_W = re.compile(r"\bevidence\b|\bexpert|\btestimony|\bwitness|\bDr\.", re.I)
-
-
-def sort_paragraph(p):
+def label_paragraph(text, section, parties):
     """Give each kind points for its clue words, then pick the clear winner.
     Strong clue = 2 points (up to 2 counted), weak clue = 1 point (up to 3 counted),
-    so one kind cannot win just by repeating similar words."""
-    text = p.text
-    scores, first_strong, strong_n = {}, {}, {}
+    so one kind cannot win just by repeating similar words.
+    Returns (kind, note, side, clues)."""
+    scores, first_strong, strong_n, clues = {}, {}, {}, {}
     for kind, rules in COMPILED.items():
         found, n_strong, n_weak, spans = [], 0, 0, []
         for rx, pts in rules:
-            hit = rx.search(text)
-            if not hit:
-                continue
             # the same words must not count twice (e.g. "expert witness" and "witness")
             hits = [h for h in rx.finditer(text) if not any(h.start() < b and a < h.end() for a, b in spans)]
             if not hits:
@@ -354,16 +337,16 @@ def sort_paragraph(p):
                 first_strong[kind] = min(first_strong.get(kind, hit.start()), hit.start())
             else:
                 n_weak += 1
-        if kind == "W" and p.section and SECTION_W.search(p.section):
+        if kind == "W" and section and SECTION_W.search(section):
             n_weak += 1
-            found.append(f"section: {p.section}")
-        if kind == "E" and found and p.section and SECTION_E.search(p.section):
+            found.append(f"section: {section}")
+        if kind == "E" and found and section and SECTION_E.search(section):
             n_strong += 1
-            found.append(f"section: {p.section}")
+            found.append(f"section: {section}")
         scores[kind] = 2 * min(n_strong, 2) + min(n_weak, 3)
         strong_n[kind] = n_strong
         if found:
-            p.clues[kind] = found
+            clues[kind] = found
     # The kind whose strong clue comes first gets 2 bonus points:
     # the opening words of a paragraph usually show what it is.
     if first_strong:
@@ -374,6 +357,7 @@ def sort_paragraph(p):
     e_cite = COMPILED["E"][1][0].search(text)
     if not (e_cite or (e_main and (e_main[0].start() < 120 or len(e_main) >= 2))):
         strong_n["E"] = 0
+
     # A witness summary, an argument or an earlier court needs at least one
     # strong clue (a witness summary may also rest on 3 weak ones).
     def counts(k):
@@ -383,42 +367,34 @@ def sort_paragraph(p):
     ranked = sorted(((k, v if counts(k) else 0) for k, v in scores.items()), key=lambda kv: kv[1], reverse=True)
     (k1, s1), (k2, s2) = ranked[0], ranked[1]
     names = {**KINDS, "E": "earlier court's decision"}
+    note, side = "", ""
     if QUOTES_LAW.search(text[:400]) and not strong_n["R"]:
-        p.kind, p.note = "N", "mostly quotes a law or another case"
+        kind, note = "N", "mostly quotes a law or another case"
     elif s1 == s2 and s1 > 0:
-        p.kind, p.note = "N", f"mixed clues ({names[k1]} / {names[k2]})"
+        kind, note = "N", f"mixed clues ({names[k1]} / {names[k2]})"
     elif k1 == "E":
-        p.kind, p.note = "N", "describes an earlier court's decision"
+        kind, note = "N", "describes an earlier court's decision"
     elif s1 >= 2:
-        p.kind = k1
+        kind = k1
     elif scores["W"] == 2:
-        p.kind, p.note = "N", "weak signs of a witness summary"
+        kind, note = "N", "weak signs of a witness summary"
     else:
         # Nobody else (no witness, side or earlier court) is speaking,
         # so the words are the court's own.
-        p.kind, p.note = "R", "no witness, side or earlier court is speaking, so these are the court's own words"
-    if p.kind == "A":
-        p.side = find_side(p)
-        if p.side == "side not clear" and strong_n["A"] == 1:
-            p.kind, p.note, p.side = "N", "argument words, but no speaker found", ""
-    p.scores = scores
-    return p
+        kind, note = "R", "no witness, side or earlier court is speaking, so these are the court's own words"
+    if kind == "A":
+        side = find_side(text, parties)
+        if side == "side not clear" and strong_n["A"] == 1:
+            kind, note, side = "N", "argument words, but no speaker found", ""
+    return kind, note, side, clues
 
 
-ARG_VERB = re.compile(r"\b(?:argues|argued|contends|contended|submits|submitted|alleges|alleged|asserts|asserted|"
-                      r"claims|claimed|maintains|maintained|urges|urged|advances|advanced|acknowledges|asks|"
-                      r"objected|framed|takes the position|took the position|position|argument)\b", re.I)
-GOV_WORDS = re.compile(r"\b(?:Crown|Correctional Service|CSC|the Service|Attorney General|Her Majesty|Commissioner)\b", re.I)
-DEFENCE = re.compile(r"\bthe defen[cs]e\b|\bthe accused\b", re.I)
-ROLE_WORDS = re.compile(r"\b(plaintiff|defendant|appellant|respondent|applicant)s?\b", re.I)
-
-
-def find_side(p):
+def find_side(text, parties):
     """Whose argument is it? Looks at the words just before the argument verb."""
-    roles, person = p.parties["roles"], p.parties["person"]
+    roles, person = parties["roles"], parties["person"]
     person_rx = re.compile(r"\b" + re.escape(person) + r"\b", re.I)
-    for verb in list(ARG_VERB.finditer(p.text))[:3]:
-        window = p.text[max(0, verb.start() - 90):verb.start()]
+    for verb in list(ARG_VERB.finditer(text))[:3]:
+        window = text[max(0, verb.start() - 90):verb.start()]
         best, where = None, -1
         for m in ROLE_WORDS.finditer(window):
             side = roles.get(m.group(1).lower(), "unknown")
@@ -442,76 +418,248 @@ def find_side(p):
     return "side not clear"
 
 
-def load_folder(folder):
-    files = sorted(f for f in folder.glob("*.txt") if not f.name.startswith("_"))
-    decisions = {}
-    for f in files:
-        paras = [sort_paragraph(p) for p in parse_decision(f)]
-        if paras:
-            decisions[nice_name(f)] = paras
-    return decisions
-
-
-# ---------------------------------------------------------------------------
-# Topic view and "read together" pairs
-# ---------------------------------------------------------------------------
 def topic_regex(topic):
     words = [w.strip() for w in topic.split("|") if w.strip()]
     return re.compile(r"\b(?:" + "|".join(re.escape(w) for w in words) + r")", re.I)
 
 
-def topic_matches(decisions, trx):
-    return {d: [p for p in ps if trx.search(p.text)] for d, ps in decisions.items()}
+# =============================================================================
+# STEP 3: STORE (SQLite) AND THE SQL QUESTIONS
+# =============================================================================
+# Step 3 (STORE) and the SQL questions JusticeLens asks.
+#
+# Every decision is saved in a small SQLite database (justicelens.db), so the
+# results can be counted, grouped and joined with plain SQL. You can open the
+# file in "DB Browser for SQLite" to look at the tables yourself.
+#
+# The design (an ERD in words):
+#
+#     kind (lookup)        1 ──< paragraph       one label has many paragraphs
+#     decision (strong)    1 ──< party           a decision names its parties
+#     decision (strong)    1 ──< paragraph       a decision has many paragraphs
+#     paragraph (weak)     1 ──< clue            a paragraph has many clue words
+#     paragraph >──< paragraph through para_link (a paragraph can cite many, and be cited by many)
+#
+# paragraph is a WEAK entity: "paragraph 82" exists in every decision, so a
+# paragraph is only identified by its decision AND its number, a composite key.
+
+SCHEMA = """
+CREATE TABLE kind (                    -- lookup table: W, A, R, N and their names
+    code  TEXT PRIMARY KEY,
+    name  TEXT NOT NULL
+);
+CREATE TABLE decision (                -- strong entity: one court decision
+    decision_id  INTEGER PRIMARY KEY,  -- also the court order: 1 = trial, 2 = appeal, ...
+    name         TEXT NOT NULL UNIQUE  -- e.g. "2015 FC 1093"
+);
+CREATE TABLE party (                   -- weak entity: the parties named at the top
+    decision_id  INTEGER NOT NULL REFERENCES decision,
+    role         TEXT NOT NULL,        -- plaintiff, defendant, appellant ...
+    side         TEXT NOT NULL,        -- "person" or "gov"
+    PRIMARY KEY (decision_id, role)
+);
+CREATE TABLE paragraph (               -- weak entity: identified by decision + number
+    decision_id  INTEGER NOT NULL REFERENCES decision,
+    para_no      INTEGER NOT NULL,     -- the [82] printed in the decision
+    seq          INTEGER NOT NULL,     -- reading order inside the decision
+    reasons      TEXT NOT NULL,        -- "Main reasons" or e.g. "Rowe J. (dissenting in part)"
+    section      TEXT NOT NULL,        -- last heading seen, e.g. "II. Analysis"
+    body         TEXT NOT NULL,
+    kind         TEXT NOT NULL REFERENCES kind,
+    note         TEXT NOT NULL DEFAULT '',
+    side         TEXT NOT NULL DEFAULT '',
+    PRIMARY KEY (decision_id, para_no)
+);
+CREATE TABLE clue (                    -- weak entity: the clue words found in a paragraph
+    decision_id  INTEGER NOT NULL,
+    para_no      INTEGER NOT NULL,
+    kind         TEXT NOT NULL,        -- W, A, R, or E (an earlier court's decision)
+    word         TEXT NOT NULL,
+    ord          INTEGER NOT NULL,     -- order the words were found in
+    FOREIGN KEY (decision_id, para_no) REFERENCES paragraph
+);
+CREATE TABLE para_link (               -- associative entity: paragraph -> paragraph it cites
+    src_id  INTEGER NOT NULL,  src_no  INTEGER NOT NULL,   -- the citing paragraph
+    tgt_id  INTEGER NOT NULL,  tgt_no  INTEGER NOT NULL,   -- the paragraph it points to
+    stance  TEXT NOT NULL,             -- error / agree / both / describes
+    words   TEXT NOT NULL,             -- the court's words, separated by |
+    ref     TEXT NOT NULL,             -- e.g. "paragraph 82"
+    pos     INTEGER NOT NULL,          -- where the reference starts in the text
+    ord     INTEGER NOT NULL,          -- order found
+    PRIMARY KEY (src_id, src_no, tgt_id, tgt_no),    -- the same link is stored once
+    FOREIGN KEY (src_id, src_no) REFERENCES paragraph,
+    FOREIGN KEY (tgt_id, tgt_no) REFERENCES paragraph
+);
+"""
+
+_patterns = {}
 
 
-def read_together(decisions, trx, per_decision=6):
-    """Witness/expert summaries with reliability words, next to later
-    court reasoning on the same topic. Suggests reading - never judges."""
+def regexp(pattern, text):
+    """Lets SQL search with patterns:  WHERE body REGEXP 'burden|onus'  (case ignored)."""
+    if pattern not in _patterns:
+        _patterns[pattern] = re.compile(pattern, re.I)
+    return _patterns[pattern].search(text) is not None
+
+
+def open_db(path):
+    """Make a fresh, empty database every run."""
+    if path.exists():
+        path.unlink()
+    db = sqlite3.connect(path)
+    db.row_factory = sqlite3.Row           # rows can be read by column name
+    db.create_function("REGEXP", 2, regexp)
+    db.executescript(SCHEMA)
+    db.executemany("INSERT INTO kind VALUES (?, ?)", KINDS.items())
+    return db
+
+
+def load_folder(db, folder):
+    """READ every .txt decision, LABEL its paragraphs and STORE them."""
+    files = sorted(f for f in folder.glob("*.txt") if not f.name.startswith("_"))
+    for f in files:
+        paras, parties = parse_decision(f)
+        if not paras:
+            continue
+        cur = db.execute("INSERT INTO decision (name) VALUES (?)", (nice_name(f),))
+        d = cur.lastrowid
+        db.executemany("INSERT INTO party VALUES (?, ?, ?)", [(d, r, s) for r, s in parties["roles"].items()])
+        for seq, p in enumerate(paras):
+            kind, note, side, clues = label_paragraph(p["text"], p["section"], parties)
+            db.execute("INSERT OR REPLACE INTO paragraph VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (d, p["no"], seq, p["reasons"], p["section"], p["text"], kind, note, side))
+            db.executemany("INSERT INTO clue VALUES (?, ?, ?, ?, ?)",
+                           [(d, p["no"], k, w, i) for k, words in clues.items() for i, w in enumerate(words)])
+    db.commit()
+
+
+class Para:
+    """One paragraph, read back from the database (a row of paragraph JOIN decision)."""
+
+    def __init__(self, db, row):
+        self.decision, self.decision_id = row["name"], row["decision_id"]
+        self.number, self.seq = row["para_no"], row["seq"]
+        self.reasons, self.section, self.text = row["reasons"], row["section"], row["body"]
+        self.kind, self.note, self.side = row["kind"], row["note"], row["side"]
+        self.clues = {}                   # kind -> clue words, in the order found
+        for c in db.execute("SELECT kind, word FROM clue WHERE decision_id = ? AND para_no = ? "
+                            "ORDER BY instr('WARE', kind), ord", (self.decision_id, self.number)):
+            self.clues.setdefault(c["kind"], []).append(c["word"])
+
+
+def fetch(db, where="1", params=()):
+    """Paragraphs that match a WHERE clause, in court order and reading order."""
+    rows = db.execute("SELECT d.name, p.* FROM paragraph p JOIN decision d ON d.decision_id = p.decision_id "
+                      f"WHERE {where} ORDER BY d.decision_id, p.seq", params).fetchall()
+    return [Para(db, r) for r in rows]
+
+
+def all_paragraphs(db):
+    """Every decision with its paragraphs: {"2015 FC 1093": [Para, Para, ...], ...}"""
+    out = {}
+    for p in fetch(db):
+        out.setdefault(p.decision, []).append(p)
+    return out
+
+
+def kind_counts(db):
+    """How many paragraphs of each kind are in each decision (GROUP BY)."""
+    return db.execute("""
+        SELECT d.name, COUNT(*) AS total,
+               SUM(p.kind = 'W') AS W, SUM(p.kind = 'A') AS A,
+               SUM(p.kind = 'R') AS R, SUM(p.kind = 'N') AS N
+        FROM decision d JOIN paragraph p ON p.decision_id = d.decision_id
+        GROUP BY d.decision_id
+        ORDER BY d.decision_id""").fetchall()
+
+
+def side_counts(db):
+    """For each decision, how many arguments come from each side (GROUP BY side)."""
+    out = []
+    for d in db.execute("SELECT decision_id, name FROM decision ORDER BY decision_id").fetchall():
+        rows = db.execute("""SELECT side, COUNT(*) AS n FROM paragraph
+                             WHERE decision_id = ? AND kind = 'A'
+                             GROUP BY side ORDER BY MIN(seq)""", (d["decision_id"],)).fetchall()
+        out.append((d["name"], [(r["side"], r["n"]) for r in rows]))
+    return out
+
+
+def topic_matches(db, trx):
+    """Every paragraph that mentions the topic, decision by decision."""
+    decisions = db.execute("SELECT decision_id, name FROM decision ORDER BY decision_id").fetchall()
+    return {d["name"]: fetch(db, "p.decision_id = ? AND p.body REGEXP ?", (d["decision_id"], trx.pattern))
+            for d in decisions}
+
+
+READ_TOGETHER = """
+SELECT w.para_no AS w_no, r.para_no AS r_no
+FROM paragraph w
+JOIN paragraph r ON r.decision_id = w.decision_id        -- self-join: a paragraph with a paragraph
+WHERE w.decision_id = :d
+  AND w.kind = 'W' AND w.body REGEXP :topic AND w.body REGEXP :rel  -- a witness summary with reliability words
+  AND r.kind = 'R' AND r.note = '' AND r.body REGEXP :topic         -- the court's own reasoning, same topic
+  AND r.para_no > w.para_no                                         -- that comes later
+  AND (SELECT COUNT(*) FROM paragraph r2                            -- subquery: keep only the first two
+       WHERE r2.decision_id = w.decision_id AND r2.kind = 'R' AND r2.note = ''
+         AND r2.body REGEXP :topic AND r2.para_no > w.para_no AND r2.seq < r.seq) < 2
+ORDER BY w.seq, r.seq
+LIMIT 6
+"""
+
+
+def read_together(db, decisions, trx):
+    """Witness/expert summaries with reliability words, next to later court reasoning
+    on the same topic. Suggests reading - never judges."""
     pairs = {}
-    for d, ps in decisions.items():
+    for d in db.execute("SELECT decision_id, name FROM decision ORDER BY decision_id").fetchall():
+        by_no = {p.number: p for p in decisions[d["name"]]}
         found = []
-        summaries = [p for p in ps if p.kind == "W" and trx.search(p.text) and RELIABILITY.search(p.text)]
-        # only paragraphs with real reasoning clues, not "court's own words" by default
-        reasoning = [p for p in ps if p.kind == "R" and not p.note and trx.search(p.text)]
-        for w in summaries:
-            later = [r for r in reasoning if r.number > w.number][:2]
-            for r in later:
-                words = sorted({m.group(0).lower() for m in RELIABILITY.finditer(w.text)})
-                found.append((w, r, words))
-        pairs[d] = found[:per_decision]
+        for row in db.execute(READ_TOGETHER, {"d": d["decision_id"], "topic": trx.pattern,
+                                              "rel": RELIABILITY.pattern}).fetchall():
+            w, r = by_no[row["w_no"]], by_no[row["r_no"]]
+            words = sorted({m.group(0).lower() for m in RELIABILITY.finditer(w.text)})
+            found.append((w, r, words))
+        pairs[d["name"]] = found
     return pairs
 
 
-# ---------------------------------------------------------------------------
-# Paragraph links: where a higher court points to the court below
-# ---------------------------------------------------------------------------
-# Higher courts cite the paragraphs they are reviewing, e.g. "(reasons, at
-# paragraph 82)" or "...: para. 82". JusticeLens follows those numbers and shows
-# the words each court uses. It never decides which court was right.
-PARA_REF = re.compile(
-    r"\b(?:paragraphs?|paras?\.)\s*(\d{1,4}(?:\s*(?:-|–|to)\s*\d{1,4})?"
-    r"(?:\s*(?:,\s*and|,|and)\s*\d{1,4}(?:\s*(?:-|–|to)\s*\d{1,4})?)*)", re.I)
-OTHER_CASE = re.compile(
-    r"\b\d{4}\s+(?:SCC|FCA|FC|CanLII|BCCA|ONCA|QCCA|ABCA|YKCA|FCTD)\s+\d+|S\.C\.R\.|F\.T\.R\.|N\.R\.|C\.R\.R\.|"
-    r"\bv\.\s|\(\d{4}\)|\bR\.F\.|\bA\.R\.|Statement of Claim|\byour paragraph|\bsee\s", re.I)
-ERROR_WORDS = re.compile(
-    r"\berred\b|\berror\b|\bincorrect\w*|\bmisapprehend\w*|\bmisconstru\w*|\bwrong(?:ly)?\b|"
-    r"\bfail(?:ed|ing) to (?:require|consider|address|apply|explain|give|conclude)\b|"
-    r"\bdid not (?:expressly )?(?:consider|address)\b|\bought to have\b|\bcited no authority\b|"
-    r"\bshould not be seen to endorse\b|\bmy concern\b", re.I)
-COURT_IN_SENTENCE = re.compile(r"\btrial judge|\bthe judge\b|\bFederal Court|\bCourt of Appeal|\bthe Court\b|"
-                               r"\b[Hh]e\b|\b[Ss]he\b|\breasons\b|\bmy colleague", re.I)
-NEGATED = re.compile(r"\b(?:no indication that|not|never|no)\b[^.]{0,30}$", re.I)
-QUOTED = re.compile(r"[“\"][^”\"]{0,600}[”\"]")
-AGREE_WORDS = re.compile(
-    r"\bcorrect(?:ly)?\b|\bwas right\b|\bmade no error\b|\bno error\b|\bdid not err\b|\bamply supported\b|"
-    r"\breasonably concluded\b|\bI agree with the trial judge\b|\bnot (?:be )?disturb\w*", re.I)
-SENT_END = re.compile(r"(?<!\bDr)(?<!\bMr)(?<!\bMs)(?<!\bss)(?<!\bs)(?<!\bv)(?<!\bpara)(?<!\bparas)(?<!\bNo)"
-                      r"(?<!\bJ)(?<!\bJJ)[.?!]\s+(?=[A-Z“\"(])")
-TRIAL_WORDS = re.compile(r"\btrial judge\b|\bthe judge\b|\bFederal Court(?! of Appeal)\b|\btrial\b", re.I)
-APPEAL_WORDS = re.compile(r"\bCourt of Appeal\b", re.I)
-SELF_WORDS = re.compile(r"\bmy colleague\b|\bthe majority\b|\bJustice \w+ relies\b", re.I)
+def save_links(db, links):
+    """Store the paragraph links. The primary key keeps each link only once."""
+    for i, l in enumerate(links):
+        db.execute("INSERT OR IGNORE INTO para_link VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                   (l["sp"].decision_id, l["sp"].number, l["tp"].decision_id, l["tp"].number,
+                    l["stance"], "|".join(l["words"]), l["ref"], l["pos"], i))
+    db.commit()
 
+
+def link_groups(db, decisions):
+    """The cited paragraphs, most-cited first (GROUP BY), each with its links."""
+    para = {(p.decision_id, p.number): p for ps in decisions.values() for p in ps}
+    groups = []
+    for g in db.execute("""
+            SELECT d.name, l.tgt_id, l.tgt_no
+            FROM para_link l JOIN decision d ON d.decision_id = l.tgt_id
+            GROUP BY l.tgt_id, l.tgt_no
+            ORDER BY COUNT(DISTINCT l.src_id) DESC, COUNT(*) DESC, l.tgt_no, MIN(l.ord)""").fetchall():
+        links = []
+        for l in db.execute("SELECT * FROM para_link WHERE tgt_id = ? AND tgt_no = ? ORDER BY ord",
+                            (g["tgt_id"], g["tgt_no"])).fetchall():
+            sp = para[(l["src_id"], l["src_no"])]
+            links.append({"src": sp.decision, "sp": sp, "tp": para[(l["tgt_id"], l["tgt_no"])],
+                          "stance": l["stance"], "words": l["words"].split("|") if l["words"] else [],
+                          "pos": l["pos"], "ref": l["ref"]})
+        groups.append(((g["name"], g["tgt_no"]), links))
+    return groups
+
+
+# =============================================================================
+# PARAGRAPH LINKS BETWEEN COURTS
+# =============================================================================
+# Paragraph links: where a higher court points to a paragraph of the court below.
+#
+# Higher courts cite the paragraphs they review, e.g. "(reasons, at paragraph 82)".
+# JusticeLens follows those numbers and shows the words each court uses
+# ("erred", "correctly"). It never decides which court was right.
 
 def stance_words(text):
     """Words a court uses about a court decision (shown, never judged).
@@ -630,15 +778,11 @@ def read_on(decisions, p, limit=3):
     return found[:limit]
 
 
-def group_links(links):
-    groups = {}
-    for l in links:
-        groups.setdefault((l["tgt"], l["tp"].number), []).append(l)
-    def rank(item):
-        (tgt, num), ls = item
-        return (-len({l["src"] for l in ls}), -len(ls), num)
-    return sorted(groups.items(), key=rank)
-
+# =============================================================================
+# STEP 4: SHOW (terminal and report.html)
+# =============================================================================
+# Step 4 (SHOW): print the results in the terminal and build report.html.
+# The numbers come from the SQL queries in step 3.
 
 def excerpt_at(text, pos, ref):
     """A short piece of text around a paragraph reference, with the reference highlighted."""
@@ -654,7 +798,6 @@ def excerpt_at(text, pos, ref):
 
 STANCE_TEXT = {"error": "error words", "agree": "agreement words", "both": "error and agreement words",
                "describes": "describes it"}
-
 
 
 def label_of(p):
@@ -682,9 +825,6 @@ def why_of(p):
     return " | ".join(parts) or "no clue words"
 
 
-# ---------------------------------------------------------------------------
-# Terminal output
-# ---------------------------------------------------------------------------
 USE_COLOR = sys.stdout.isatty() or os.environ.get("TERM_PROGRAM") == "vscode"
 COL = {"W": "33", "A": "34", "R": "32", "N": "90", "b": "1", "dim": "2", "warn": "33;1"}
 
@@ -706,7 +846,7 @@ def excerpt(text, trx=None, width=380):
     return ("… " if start > 0 else "") + text[start:end] + (" …" if end < len(text) else "")
 
 
-def print_report(decisions, topic, trx, matches, pairs, folder, links=None):
+def print_report(db, decisions, topic, trx, matches, pairs, folder, groups):
     line = "─" * 78
     print()
     print(c("JusticeLens", "b") + "  ·  sorts the record, does not decide")
@@ -714,18 +854,13 @@ def print_report(decisions, topic, trx, matches, pairs, folder, links=None):
     print(f"Read {len(decisions)} decision(s) from: {folder.name}/")
     print()
     print(f"{'Decision':<22}{'Paragraphs':>11}{'W':>6}{'A':>6}{'R':>6}{'Not sorted':>12}")
-    for d, ps in decisions.items():
-        n = {k: sum(p.kind == k for p in ps) for k in KINDS}
+    for n in kind_counts(db):                        # SQL: GROUP BY decision
         cells = "".join(c(str(n[k]).rjust(w), k) for k, w in (("W", 6), ("A", 6), ("R", 6), ("N", 12)))
-        print(f"{d:<22}{len(ps):>11}" + cells)
+        print(f"{n['name']:<22}{n['total']:>11}" + cells)
     print(c("W = witness/expert summary   A = one side's argument   R = court's own reasoning", "dim"))
-    for d, ps in decisions.items():
-        sides = {}
-        for p in ps:
-            if p.kind == "A":
-                sides[p.side] = sides.get(p.side, 0) + 1
+    for d, sides in side_counts(db):                 # SQL: GROUP BY side
         if sides:
-            print(c(f"   {d}: arguments by side - " + ", ".join(f"{k} {v}" for k, v in sides.items()), "dim"))
+            print(c(f"   {d}: arguments by side - " + ", ".join(f"{k} {v}" for k, v in sides), "dim"))
     print()
     total = sum(len(v) for v in matches.values())
     print(c(f"Topic: {topic}", "b") + f"  ->  {total} paragraph(s) across {len(decisions)} court(s)")
@@ -744,12 +879,11 @@ def print_report(decisions, topic, trx, matches, pairs, folder, links=None):
         if len(ps) > 8:
             print(c(f"   … {len(ps) - 8} more in report.html", "dim"))
         print()
-    if links is not None:
+    if groups is not None:
         print(c("Paragraph links: where each court points to another court's paragraph", "b"))
         print(c("   JusticeLens follows the paragraph numbers the courts cite and shows the words they use.", "dim"))
         print(c("   It does not decide which court was right.", "dim"))
         print(c(line, "dim"))
-        groups = group_links(links)
         if not groups:
             print(c("   no paragraph links found", "dim"))
         for (tgt, num), ls in groups[:6]:
@@ -782,9 +916,6 @@ def print_report(decisions, topic, trx, matches, pairs, folder, links=None):
     print(c("   Labels come from simple clue words and can be wrong. Read each paragraph yourself.", "dim"))
 
 
-# ---------------------------------------------------------------------------
-# HTML report
-# ---------------------------------------------------------------------------
 CSS = """
 :root{--ink:#1c2333;--muted:#5b6475;--paper:#f6f4ef;--line:#e3dfd6;--navy:#1d2b4f;
 --W:#b45309;--Wb:#fdf0d5;--A:#1d4ed8;--Ab:#e0e9fd;--R:#047857;--Rb:#dcf3ea;--N:#4b5563;--Nb:#eceef1}
@@ -861,7 +992,7 @@ def card_html(p, trx, full=True):
             f'{warn}{more}</div>')
 
 
-def build_html(decisions, topic, trx, matches, pairs, folder, links=None):
+def build_html(db, decisions, topic, trx, matches, pairs, folder, groups):
     e = html.escape
     now = datetime.now().strftime("%d %b %Y, %H:%M")
     out = [f"<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
@@ -879,24 +1010,18 @@ def build_html(decisions, topic, trx, matches, pairs, folder, links=None):
     # Overview
     out.append("<h2>What is in each decision</h2><p class='sub'>Every numbered paragraph, "
                "sorted by kind. Labels are suggestions to check, not findings.</p><div class='over'>")
-    for d, ps in decisions.items():
-        n = {k: sum(p.kind == k for p in ps) for k in KINDS}
+    for n, (d, sides) in zip(kind_counts(db), side_counts(db)):
         segs = "".join(f"<span class='{k}' style='flex:{n[k]}' title='{e(KINDS[k])}: {n[k]}'>{n[k]}</span>"
                        for k in "WARN" if n[k])
-        sides = {}
-        for p in ps:
-            if p.kind == "A":
-                sides[p.side] = sides.get(p.side, 0) + 1
-        side_txt = (" · ".join(f"{e(k)}: {v}" for k, v in sides.items())) if sides else "none"
-        out.append(f"<div class='orow'><b>{e(d)}</b><span class='n'>{len(ps)} paragraphs</span>"
+        side_txt = (" · ".join(f"{e(k)}: {v}" for k, v in sides)) if sides else "none"
+        out.append(f"<div class='orow'><b>{e(d)}</b><span class='n'>{n['total']} paragraphs</span>"
                    f"<div><div class='bar'>{segs}</div><div class='sides'>Arguments by side - {side_txt}</div></div></div>")
     out.append("</div><div class='legend'>" + "".join(
         f"<span><i style='background:var(--{k})'></i>{k} · {e(KINDS[k])}</span>" if k != "N" else
         f"<span><i style='background:#9aa1ad'></i>Not sorted</span>" for k in "WARN") + "</div>")
 
     # Paragraph links
-    if links is not None:
-        groups = group_links(links)
+    if groups is not None:
         out.append("<h2>Paragraph links: how each court reads the court below</h2><p class='sub'>Higher courts cite "
                    "the exact paragraphs they review. JusticeLens follows those numbers and shows the words each court "
                    "uses about them (for example “erred” or “correctly”). It does not decide which court was right.</p>")
@@ -960,6 +1085,27 @@ def build_html(decisions, topic, trx, matches, pairs, folder, links=None):
                "reasons for judgment, never with transcripts, so every witness or expert summary is the judge's "
                "description, not the witness's own words.</footer></body></html>")
     return "".join(out)
+
+
+# =============================================================================
+# THE TEST AND RUNNING THE PROGRAM
+# =============================================================================
+
+# ---------------------------------------------------------------------------
+# SETTINGS - change these and press Run
+# ---------------------------------------------------------------------------
+TOPIC = "burden|onus"          # words to look for; use | to mean "or"
+DECISIONS_FOLDER = "decisions"  # where your .txt decisions are saved
+TEST_SIZE = 15                  # passages in the hand-labelling test
+TEST_SEED = 499                 # keeps the random test passages the same each time
+
+BASE = Path(__file__).resolve().parent
+
+EWERT_LINKS = [
+    ("2015_FC_1093.txt", "https://canlii.ca/t/gl9d9"),
+    ("2016_FCA_203.txt", "https://canlii.ca/t/gss4v"),
+    ("2018_SCC_30.txt", "https://www.canlii.org/en/ca/scc/doc/2018/2018scc30/2018scc30.html"),
+]
 
 
 # ---------------------------------------------------------------------------
@@ -1072,9 +1218,12 @@ def main():
     ap.add_argument("--no-open", action="store_true", help="do not open the report in a browser")
     args = ap.parse_args()
 
-    ensure_folders()
+    (BASE / DECISIONS_FOLDER).mkdir(exist_ok=True)
     folder = BASE / (args.folder or DECISIONS_FOLDER)
-    decisions = load_folder(folder) if folder.exists() else {}
+    db = open_db(BASE / "justicelens.db")
+    if folder.exists():
+        load_folder(db, folder)                     # steps 1-3: READ, LABEL, STORE
+    decisions = all_paragraphs(db)
 
     if not decisions:
         print(f"\nNo decisions found in the '{folder.name}' folder.")
@@ -1093,13 +1242,14 @@ def main():
 
     topic = args.topic or TOPIC
     trx = topic_regex(topic)
-    matches = topic_matches(decisions, trx)
-    pairs = read_together(decisions, trx)
-    links = find_links(decisions)
+    matches = topic_matches(db, trx)                # SQL: WHERE body REGEXP topic
+    pairs = read_together(db, decisions, trx)       # SQL: self-join + subquery
+    save_links(db, find_links(decisions))
+    groups = link_groups(db, decisions)             # SQL: GROUP BY cited paragraph
 
-    print_report(decisions, topic, trx, matches, pairs, folder, links)
+    print_report(db, decisions, topic, trx, matches, pairs, folder, groups)    # step 4: SHOW
     out = BASE / "report.html"
-    out.write_text(build_html(decisions, topic, trx, matches, pairs, folder, links), encoding="utf-8")
+    out.write_text(build_html(db, decisions, topic, trx, matches, pairs, folder, groups), encoding="utf-8")
     print(f"\nReport saved: {out.name}" + ("" if args.no_open else "  (opening in your browser)"))
     if not args.no_open:
         webbrowser.open(out.as_uri())
