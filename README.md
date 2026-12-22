@@ -113,4 +113,4 @@ The clue lists are in `RULES` near the top of `justicelens.py`. You can read the
 
 **Note:** the clue words were improved using the three Ewert decisions, so the 15-passage test may score higher on these decisions than it would on new ones.
 
-Built for CAPS 499 at Capilano University, with help from Claude (Anthropic).
+AI Acknowledgement: Built for CAPS 499 at Capilano University with help from Claude in some parts of coding. 
